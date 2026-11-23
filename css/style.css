@@ -67,6 +67,14 @@ input[type=color] { width:26px; height:26px; border:0; padding:0; background:non
 .hint { color:var(--muted); font-size:11px; margin:4px 0; }
 .hidden { display:none !important; }
 
+#timeline { display:flex; align-items:center; gap:8px; padding:5px 10px; border-top:1px solid var(--line); background:#1b1b1b; }
+.tlLbl { color:var(--muted); font-size:10px; text-transform:uppercase; letter-spacing:.5px; flex:none; }
+#tlCells { display:flex; gap:3px; overflow-x:auto; flex:1; padding-bottom:2px; }
+.cell { flex:none; width:30px; height:24px; border-radius:4px; border:1px solid var(--line); background:var(--panel2); color:var(--muted); font-size:11px; cursor:pointer; font-variant-numeric:tabular-nums; position:relative; }
+.cell.has { color:var(--text); }
+.cell.has::after { content:""; position:absolute; left:50%; bottom:3px; width:4px; height:4px; margin-left:-2px; border-radius:50%; background:var(--accent); }
+.cell.on { border-color:var(--accent); background:#3a2530; color:#fff; }
+.cell.add { color:var(--accent2); border-style:dashed; }
 footer { display:flex; align-items:center; gap:8px; padding:6px 10px; border-top:1px solid var(--line); background:var(--panel); }
 footer .grow { flex:1; }
 #progress { height:4px; background:#333; border-radius:2px; overflow:hidden; width:160px; }

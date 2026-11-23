@@ -187,7 +187,7 @@
         tmpx.fillStyle = ONION[j - 1];
         tmpx.fillRect(0, 0, S.W, S.H);
         tmpx.globalCompositeOperation = "source-over";
-        c.globalAlpha = 0.45 / j;
+        c.globalAlpha = 0.3 / j;
         c.drawImage(tmp, 0, 0);
         c.globalAlpha = 1;
       }
@@ -218,7 +218,28 @@
       t = S.outlinePreview ? "Outline preview  ·  " + S.outlinePreview.length + " lines" : "Press Preview this frame";
     }
     $("frameTag").textContent = t;
+    renderTimeline();
   }
+
+  /* ---------------- timeline strip (frame by frame) ---------------- */
+  function lastIdx() { var m = 0; Object.keys(S.frames).forEach(function (n) { if (S.frames[n] !== undefined) { m = Math.max(m, +n); } }); return m; }
+  function renderTimeline() {
+    var box = $("tlCells");
+    if (S.mode !== "fbf") { return; }
+    var last = lastIdx(), html = "";
+    for (var n = 0; n <= last + 1; n++) {
+      var f = S.frames[n], isNew = n === last + 1;
+      var cls = "cell" + (n === S.idx ? " on" : "") + (f && f.length ? " has" : "") + (isNew ? " add" : "");
+      html += '<button class="' + cls + '" data-n="' + n + '" title="' + (isNew ? "New frame" : "Drawing " + (n + 1)) + '">' + (isNew ? "+" : (n + 1)) + "</button>";
+    }
+    box.innerHTML = html;
+    var on = box.querySelector(".on");
+    if (on && on.scrollIntoView) { on.scrollIntoView({ block: "nearest", inline: "nearest" }); }
+  }
+  $("tlCells").addEventListener("click", function (e) {
+    var b = e.target.closest && e.target.closest(".cell");
+    if (b) { goIdx(+b.dataset.n); }
+  });
 
   /* ---------------- undo ---------------- */
   function snap() { return { idx: S.idx, strokes: cur().slice(), area: S.area.slice() }; }
@@ -305,6 +326,15 @@
       c.closePath(); c.stroke(); c.restore();
       return;
     }
+    if (stroke.brush === "eraser") {
+      c.save();
+      c.strokeStyle = "rgba(255,255,255,0.28)"; c.lineCap = "round"; c.lineJoin = "round"; c.lineWidth = stroke.size * 2;
+      c.beginPath();
+      stroke.points.forEach(function (p, i) { if (i) { c.lineTo(p.x, p.y); } else { c.moveTo(p.x, p.y); } });
+      if (stroke.points.length === 1) { c.lineTo(stroke.points[0].x + 0.01, stroke.points[0].y); }
+      c.stroke(); c.restore();
+      return;
+    }
     DD.renderStroke(c, stroke);
   }
   function queueLive() { if (!rafPending) { rafPending = true; requestAnimationFrame(renderLive); } }
@@ -373,6 +403,14 @@
         var p = pt(e), last = s.points[s.points.length - 1];
         if (Math.abs(p.x - last.x) + Math.abs(p.y - last.y) > 1) { s.points.push({ x: p.x, y: p.y, p: last.p }); }
       }
+    }
+    if (s.brush === "eraser") {
+      var before = cur(), after = DD.eraseStrokes(before, s.points, s.size);
+      if (after.length !== before.length || after.some(function (x, i) { return x !== before[i]; })) {
+        pushUndo(); S.frames[S.idx] = after;
+      }
+      renderInk(); tag();
+      return;
     }
     pushUndo();
     cur().push(s);
@@ -537,6 +575,7 @@
     Array.prototype.forEach.call(document.querySelectorAll(".outlineOnly"), function (g) { g.classList.toggle("hidden", m !== "outline"); });
     $("clear").textContent = m === "fbf" ? "Clear frame" : "Clear";
     $("lenGroup").classList.toggle("hidden", m === "outline");
+    $("timeline").classList.toggle("hidden", m !== "fbf");
     lenInfo();
     if (S.tool === "area" && m !== "outline") { S.tool = "draw"; }
     if (m !== "fbf" && S.idx !== 0) {
@@ -551,7 +590,7 @@
   });
 
   // slider value readouts
-  ["size", "opacity", "stab", "fillGap", "fillAng", "boil", "fBoil", "oDetail", "oSimp", "oMin", "oBoil", "bgDim"].forEach(function (id) {
+  ["size", "opacity", "stab", "fillGap", "fillAng", "aTrail", "boil", "fBoil", "oDetail", "oSimp", "oMin", "oBoil", "bgDim"].forEach(function (id) {
     var v = $(id + "V");
     var upd = function () { if (v) { v.textContent = $(id).value; } };
     $(id).addEventListener("input", upd); upd();
@@ -566,8 +605,8 @@
   $("oSel").addEventListener("change", function () { $("oLenRow").classList.toggle("hidden", $("oSel").checked); });
 
   /* ---------------- settings memory ---------------- */
-  var SAVE_IDS = ["size", "opacity", "stab", "pressure", "taper", "fillGap", "fillAng", "aOn", "aHold", "aOff", "aEase", "boil", "boilEvery",
-    "fStep", "onionOn", "onionN", "fBoil", "oSel", "oLen", "oStep", "oDetail", "oSimp", "oMin", "oBoil", "oSketch", "oKeep",
+  var SAVE_IDS = ["size", "opacity", "stab", "pressure", "taper", "fillGap", "fillAng", "aOn", "aHold", "aOff", "aTrail", "aEase", "boil", "boilEvery",
+    "fStep", "fNew", "onionOn", "onionN", "fBoil", "oSel", "oLen", "oStep", "oDetail", "oSimp", "oMin", "oBoil", "oSketch", "oKeep",
     "fxBorder", "fxBorderC", "fxBorderW", "fxGlow", "fxGlowC", "fxGlowS", "fxShadow", "bgDim", "autoClear", "lHold", "lLoop", "lMatch"];
   function save() {
     try {
@@ -590,8 +629,16 @@
   SAVE_IDS.forEach(function (id) { $(id).addEventListener("change", save); });
 
   /* ---------------- frame by frame ---------------- */
-  async function goIdx(n) {
+  // copy a drawing; strokes keep their seeds so carried-over ink doesn't flicker
+  function copyStrokes(list) { return (list || []).map(function (s) { return Object.assign({}, s); }); }
+  async function goIdx(n, blank) {
     if (n < 0 || S.busy) { return; }
+    if (S.frames[n] === undefined) {
+      // brand-new frame: like Animate's "Insert keyframe", it starts as a copy of the frame before it
+      var src = S.frames[n - 1];
+      S.frames[n] = (!blank && $("fNew").value === "keep" && src && src.length) ? copyStrokes(src) : [];
+      S.undo.push({ idx: n, strokes: [], area: S.area.slice() }); S.redo = [];
+    }
     S.idx = n;
     cur();
     var step = +$("fStep").value;
@@ -606,12 +653,20 @@
   }
   $("fPrev").addEventListener("click", function () { goIdx(S.idx - 1); });
   $("fNext").addEventListener("click", function () { goIdx(S.idx + 1); });
-  $("fCopy").addEventListener("click", function () {
-    var prev = S.frames[S.idx - 1];
-    if (!prev || !prev.length) { status("Nothing on the previous drawing to copy.", "err"); return; }
-    pushUndo();
-    S.frames[S.idx] = cur().concat(prev.map(function (s) { var c = Object.assign({}, s); c.seed = Math.floor(Math.random() * 1e6); return c; }));
-    renderInk(); tag();
+  $("fDel").addEventListener("click", function () {
+    if (S.busy || S.mode !== "fbf") { return; }
+    S.undo.push(snapAll()); if (S.undo.length > 200) { S.undo.shift(); } S.redo = [];
+    var f = {}, at = S.idx;
+    Object.keys(S.frames).forEach(function (n) {
+      n = +n;
+      if (n < at) { f[n] = S.frames[n]; } else if (n > at) { f[n - 1] = S.frames[n]; }
+    });
+    if (!Object.keys(f).length) { f[0] = []; }
+    S.frames = f;
+    var last = lastIdx();
+    S.idx = Math.min(at, last);
+    bgFor(S.idx); renderAll();
+    status("Frame deleted. Ctrl+Z brings it back.", "ok");
   });
   $("fRestart").addEventListener("click", async function () {
     if (S.busy) { return; }
@@ -724,6 +779,7 @@
       var offF = Math.max(0, parseInt($("aOff").value, 10) || 0);
       if (on + hold + offF === 0) { hold = 1; }
       var every = +$("boilEvery").value, amt = +$("boil").value * k(), ek = $("aEase").value;
+      var T = Math.max(0.05, Math.min(1, (+$("aTrail").value || 100) / 100));
       var L = lenOpts(), cycle = on + hold + offF, reps = L.reps, lastHold = hold + L.hold, loopAll = false, count;
       if (L.match) {
         count = await matchFrames(S.startTicks);
@@ -751,8 +807,10 @@
         },
         draw: function (i, ctx) {
           var a = at(i), o = { boilAmt: amt, boilSeed: Math.floor(i / every) };
-          if (a.ph === "on") { o.from = 0; o.to = a.t; }
-          else if (a.ph === "off") { o.from = a.t; o.to = 1; }
+          // Trail < 1: only the last T of the line is visible, so it erases from behind as it draws
+          if (a.ph === "on") { o.from = Math.max(0, a.t - T); o.to = a.t; }
+          else if (a.ph === "off") { o.from = (1 - T) + T * a.t; o.to = 1; }
+          else if (T < 1) { o.from = 1 - T; o.to = 1; }
           DD.renderDrawing(ctx, strokes, o);
         }
       };
@@ -943,8 +1001,9 @@
     else if (key === "s") { setTool("stamp"); }
     else if (key === "[") { $("size").value = Math.max(1, +$("size").value - 2); $("size").dispatchEvent(new Event("input")); }
     else if (key === "]") { $("size").value = Math.min(80, +$("size").value + 2); $("size").dispatchEvent(new Event("input")); }
-    else if (key === "," && S.mode === "fbf") { goIdx(S.idx - 1); }
-    else if (key === "." && S.mode === "fbf") { goIdx(S.idx + 1); }
+    else if (key === "o") { $("onionOn").checked = !$("onionOn").checked; renderOnion(); save(); }
+    else if ((key === "," || key === "<") && S.mode === "fbf") { goIdx(S.idx - 1); }
+    else if ((key === "." || key === ">") && S.mode === "fbf") { goIdx(S.idx + 1, e.shiftKey); }
     else if (key === " ") { e.preventDefault(); play(); }
   });
 

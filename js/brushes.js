@@ -334,6 +334,59 @@ window.DD = DD;
     }
   };
 
+  /* ---------- real eraser: cut the ink out of the strokes ---------- */
+  // Removes every part of every stroke that the eraser path touches, splitting
+  // strokes where needed. The ink is really gone (not hidden), so it stays gone
+  // under boil, in copies on later frames and in the render.
+  function segDist2(p, a, b) {
+    var dx = b.x - a.x, dy = b.y - a.y, l = dx * dx + dy * dy, t = 0;
+    if (l > 0) { t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l)); }
+    var x = a.x + dx * t - p.x, y = a.y + dy * t - p.y;
+    return x * x + y * y;
+  }
+  function densify(pts, step) {
+    var out = [pts[0]];
+    for (var i = 1; i < pts.length; i++) {
+      var a = pts[i - 1], b = pts[i], n = Math.ceil(dist(a, b) / step);
+      for (var k = 1; k < n; k++) { out.push(lerpP(a, b, k / n)); }
+      out.push(b);
+    }
+    return out;
+  }
+  DD.eraseStrokes = function (strokes, path, radius) {
+    if (!path || !path.length) { return strokes; }
+    var ep = path.length === 1 ? [path[0], path[0]] : path;
+    var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    ep.forEach(function (p) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); });
+    var out = [];
+    strokes.forEach(function (st) {
+      if (st.brush === "eraser" || !st.points || !st.points.length) { out.push(st); return; }
+      var r = radius + st.size * 0.35, r2 = r * r;
+      var hit = st.points.some(function (p) { return p.x > x0 - r && p.x < x1 + r && p.y > y0 - r && p.y < y1 + r; });
+      if (!hit) { out.push(st); return; }
+      var pts = st.points.length > 1 ? densify(st.points, Math.max(1, radius * 0.3)) : st.points;
+      var run = [], piece = 0, cut = false;
+      var flush = function () {
+        if (run.length > 1 || (run.length === 1 && st.points.length === 1)) {
+          var c = {}; for (var key in st) { c[key] = st[key]; }
+          c.points = run; c.seed = st.seed + piece * 7919; piece++;
+          out.push(c);
+        }
+        run = [];
+      };
+      for (var i = 0; i < pts.length; i++) {
+        var p = pts[i], gone = false;
+        if (p.x > x0 - r && p.x < x1 + r && p.y > y0 - r && p.y < y1 + r) {
+          for (var j = 1; j < ep.length; j++) { if (segDist2(p, ep[j - 1], ep[j]) <= r2) { gone = true; break; } }
+        }
+        if (gone) { cut = true; flush(); } else { run.push(p); }
+      }
+      if (!cut) { out.push(st); return; }
+      flush();
+    });
+    return out;
+  };
+
   /* ---------- finishing effects on a whole frame ---------- */
   var fxA = document.createElement("canvas"), fxB = document.createElement("canvas");
   // fx: { border:{on,color,width}, shadow:{on}, glow:{on,color,size} }
