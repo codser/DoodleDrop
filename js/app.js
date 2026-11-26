@@ -805,14 +805,16 @@
           if (a.ph === "h") { return "h" + (amt ? Math.floor(i / every) : 0); }
           return a.ph + i;
         },
-        draw: function (i, ctx) {
+        sets: { a: strokes },
+        job: function (i) {
           var a = at(i), o = { boilAmt: amt, boilSeed: Math.floor(i / every) };
           // Trail < 1: only the last T of the line is visible, so it erases from behind as it draws
           if (a.ph === "on") { o.from = Math.max(0, a.t - T); o.to = a.t; }
           else if (a.ph === "off") { o.from = (1 - T) + T * a.t; o.to = 1; }
           else if (T < 1) { o.from = 1 - T; o.to = 1; }
-          DD.renderDrawing(ctx, strokes, o);
-        }
+          return { set: "a", opt: o };
+        },
+        draw: function (i, ctx) { var j = this.job(i); DD.renderDrawing(ctx, this.sets[j.set], j.opt); }
       };
     }
     if (S.mode === "fbf") {
@@ -832,10 +834,9 @@
         count: fcount, start: S.startTicks, step: step,
         idx: function (i) { return fat(i).n; },
         key: function (i) { var a = fat(i); return "d" + a.n + "s" + (fb ? a.seed : 0); },
-        draw: function (i, ctx) {
-          var a = fat(i);
-          DD.renderDrawing(ctx, S.frames[a.n] || [], { boilAmt: fb, boilSeed: a.seed });
-        }
+        sets: (function () { var o = {}; for (var n = 0; n <= maxIdx; n++) { o["d" + n] = S.frames[n] || []; } return o; })(),
+        job: function (i) { var a = fat(i); return { set: "d" + a.n, opt: { boilAmt: fb, boilSeed: a.seed } }; },
+        draw: function (i, ctx) { var j = this.job(i); DD.renderDrawing(ctx, this.sets[j.set], j.opt); }
       };
     }
     // outline
@@ -920,6 +921,81 @@
       ("0" + d.getHours()).slice(-2) + ("0" + d.getMinutes()).slice(-2) + ("0" + d.getSeconds()).slice(-2);
   }
 
+  /* ---------------- parallel render (one worker per CPU core) ---------------- */
+  // Each worker has its own copy of the brush engine and an OffscreenCanvas, draws a frame,
+  // adds the effects and compresses the PNG. Identical neighbouring frames are drawn once.
+  var POOL = [], WORKER_URL = null;
+  function workersOk() {
+    return typeof Worker !== "undefined" && typeof OffscreenCanvas !== "undefined" && typeof Blob !== "undefined" &&
+      typeof ddEngine === "function";
+  }
+  function workerSource() {
+    return "var DD = {};\n" + ddEngine.toString() + "\n" +
+      "ddEngine(DD, function (w, h) { return new OffscreenCanvas(w || 1, h || 1); });\n" +
+      "var C = null, X = null, SETS = {}, FX = null;\n" +
+      "onmessage = function (e) {\n" +
+      "  var m = e.data;\n" +
+      "  try {\n" +
+      "    if (m.t === 'init') { C = new OffscreenCanvas(m.W, m.H); X = C.getContext('2d', { willReadFrequently: !!m.cpu }); SETS = m.sets; FX = m.fx; postMessage({ t: 'ready' }); return; }\n" +
+      "    X.clearRect(0, 0, C.width, C.height);\n" +
+      "    DD.renderDrawing(X, SETS[m.set] || [], m.opt);\n" +
+      "    var out = DD.applyFx(C, FX);\n" +
+      "    var blob = out.convertToBlob ? out.convertToBlob({ type: 'image/png' }) : null;\n" +
+      "    Promise.resolve(blob).then(function (b) {\n" +
+      "      var url = new FileReaderSync().readAsDataURL(b);\n" +
+      "      postMessage({ t: 'done', id: m.id, b64: url.slice(url.indexOf(',') + 1) });\n" +
+      "    }).catch(function (er) { postMessage({ t: 'err', id: m.id, msg: String(er) }); });\n" +
+      "  } catch (er) { postMessage({ t: 'err', id: m.id, msg: String(er && er.message || er) }); }\n" +
+      "};\n";
+  }
+  function getPool() {
+    // measured on a 24-core PC: 8 workers drawing on CPU canvases was fastest (3.6x vs one at a time);
+    // GPU canvases all queue through one GPU process and topped out around 2.3x
+    var want = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 2));
+    if (!WORKER_URL) { WORKER_URL = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" })); }
+    while (POOL.length < want) { POOL.push(new Worker(WORKER_URL)); }
+    return POOL;
+  }
+  function renderParallel(plan, write) {
+    return new Promise(function (resolve, reject) {
+      // group identical neighbouring frames: draw once, write the file for each frame
+      var runs = [], last = null;
+      for (var i = 0; i < plan.count; i++) {
+        var key = plan.key(i);
+        if (last && last.key === key) { last.frames.push(i); }
+        else { last = { key: key, job: plan.job(i), frames: [i] }; runs.push(last); }
+      }
+      var pool, f = fx(), next = 0, done = 0, written = 0, failed = false, ready = 0;
+      try { pool = getPool(); } catch (e) { reject(e); return; }
+      var fail = function (msg) {
+        if (failed) { return; } failed = true;
+        pool.forEach(function (w) { w.onmessage = null; w.onerror = null; });
+        reject(msg);
+      };
+      var feed = function (w) {
+        if (failed || next >= runs.length) { return; }
+        var r = next++;
+        w.postMessage({ t: "job", id: r, set: runs[r].job.set, opt: runs[r].job.opt });
+      };
+      pool.forEach(function (w) {
+        w.onerror = function (e) { fail("Render worker error: " + (e.message || e)); };
+        w.onmessage = function (e) {
+          var m = e.data;
+          if (failed) { return; }
+          if (m.t === "ready") { ready++; feed(w); feed(w); return; }
+          if (m.t === "err") { fail("Render worker error: " + m.msg); return; }
+          try { runs[m.id].frames.forEach(function (fi) { write(fi, m.b64); written++; }); }
+          catch (we) { fail(we); return; }
+          done++;
+          progress(written / plan.count);
+          status("Rendering " + written + " / " + plan.count + " on " + pool.length + " cores…");
+          if (done === runs.length) { resolve(); } else { feed(w); }
+        };
+        w.postMessage({ t: "init", W: S.W, H: S.H, sets: plan.sets, fx: f, cpu: true });
+      });
+    });
+  }
+
   $("render").addEventListener("click", async function () {
     if (S.busy) { return; }
     stopPlay();
@@ -934,9 +1010,21 @@
     ensureDir(S.dir + "/Doodles"); ensureDir(folder);
     var frame = document.createElement("canvas"); frame.width = S.W; frame.height = S.H;
     var fctx = frame.getContext("2d");
-    var lastKey = null, lastB64 = null;
+    var lastKey = null, lastB64 = null, t0 = Date.now(), fast = false;
     try {
-      for (var i = 0; i < plan.count; i++) {
+      if (plan.job && workersOk()) {
+        try {
+          await renderParallel(plan, function (i, b64) {
+            var w = cfs.writeFile(folder + "/" + name + "_" + pad(i) + ".png", b64, enc.Base64);
+            if (w.err) { throw "Couldn't write the PNG files (error " + w.err + ")."; }
+          });
+          fast = true;
+        } catch (pe) {
+          if (typeof pe === "string" && pe.indexOf("Couldn't write") === 0) { throw pe; }
+          status("Fast render unavailable, using standard render…");
+        }
+      }
+      for (var i = 0; i < (fast ? 0 : plan.count); i++) {
         var key = plan.key(i), b64;
         if (key === lastKey && lastB64) { b64 = lastB64; }
         else {
@@ -954,7 +1042,8 @@
         if (i % 4 === 3) { await sleep(0); }
       }
       if (S.mode === "outline") { await ev("ddSetPlayhead(" + q(String(plan.start)) + ")"); }
-      status("Placing on the timeline…");
+      var secs = ((Date.now() - t0) / 1000).toFixed(1);
+      status("Rendered " + plan.count + " frames in " + secs + " s" + (fast ? " on " + POOL.length + " cores" : "") + ". Placing on the timeline…");
       var r = parse(await ev("ddPlace(" + q(folder + "/" + name + "_0000.png") + "," + q(String(plan.start)) + "," + plan.count + "," + q(name) + ")"));
       if (!r.ok) { throw r.msg; }
       var cleared = $("autoClear").checked && clearAll(true);
@@ -1036,6 +1125,6 @@
       if (+p[0] !== S.W || +p[1] !== S.H) { setSize(+p[0], +p[1]); renderAll(); }
     }
   });
-  window.DDApp = { S: S, fit: fit, zoomAt: zoomAt, clearAll: clearAll, renderAll: renderAll, buildPlan: buildPlan, outlineStrokes: outlineStrokes, setMode: setMode, setTool: setTool };
+  window.DDApp = { renderParallel: function (p, w) { return renderParallel(p, w); }, S: S, fit: fit, zoomAt: zoomAt, clearAll: clearAll, renderAll: renderAll, buildPlan: buildPlan, outlineStrokes: outlineStrokes, setMode: setMode, setTool: setTool };
   init();
 })();

@@ -3,10 +3,9 @@
  * Rendering is deterministic (seeded), so a stroke looks the same every time,
  * which is what makes draw-on and boil animation possible.
  */
-var DD = window.DD || {};
-window.DD = DD;
-
-(function () {
+// The engine is one function so the render workers can load the exact same code.
+// makeCanvas(w, h) returns a <canvas> on the page or an OffscreenCanvas in a worker.
+function ddEngine(DD, makeCanvas) {
   /* ---------- helpers ---------- */
   function rng(seed) {
     var a = (seed * 2654435761) >>> 0;
@@ -101,7 +100,7 @@ window.DD = DD;
   }
 
   /* ---------- scratch canvas for strokes that need flat alpha ---------- */
-  var scratch = document.createElement("canvas");
+  var scratch = makeCanvas(1, 1);
   var sctx = scratch.getContext("2d");
   function getScratch(w, h) {
     if (scratch.width !== w || scratch.height !== h) { scratch.width = w; scratch.height = h; }
@@ -388,7 +387,7 @@ window.DD = DD;
   };
 
   /* ---------- finishing effects on a whole frame ---------- */
-  var fxA = document.createElement("canvas"), fxB = document.createElement("canvas");
+  var fxA = makeCanvas(1, 1), fxB = makeCanvas(1, 1);
   // fx: { border:{on,color,width}, shadow:{on}, glow:{on,color,size} }
   DD.applyFx = function (src, fx) {
     var w = src.width, h = src.height;
@@ -432,4 +431,8 @@ window.DD = DD;
     c.drawImage(fxA, 0, 0);
     return fxB;
   };
-})();
+}
+
+var DD = window.DD || {};
+window.DD = DD;
+ddEngine(DD, function (w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; });
